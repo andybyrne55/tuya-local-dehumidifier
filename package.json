@@ -1,0 +1,35 @@
+{
+  "name": "tuya-local-dehumidifier",
+  "version": "1.0.0",
+  "type": "module",
+  "description": "Shared base of Homebridge plugins for Tuya WiFi dehumidifiers: local protocol, verified commands and HomeKit services. Not a plugin itself.",
+  "author": "Andrew Byrne",
+  "license": "Apache-2.0",
+  "homepage": "https://github.com/andybyrne55/tuya-local-dehumidifier#readme",
+  "repository": { "type": "git", "url": "git+https://github.com/andybyrne55/tuya-local-dehumidifier.git" },
+  "bugs": { "url": "https://github.com/andybyrne55/tuya-local-dehumidifier/issues" },
+  "keywords": ["tuya", "local", "dehumidifier", "homekit", "homebridge"],
+  "exports": {
+    ".": { "types": "./dist/index.d.ts", "default": "./dist/index.js" },
+    "./testing": { "types": "./dist/testing/index.d.ts", "default": "./dist/testing/index.js" }
+  },
+  "files": ["dist", "LICENSE", "NOTICE", "README.md", "CHANGELOG.md"],
+  "engines": { "node": "^22.12.0 || ^24.0.0 || ^26.0.0" },
+  "scripts": {
+    "build": "rimraf ./dist && tsc",
+    "build:test": "rimraf ./dist-test && tsc -p tsconfig.test.json",
+    "lint": "eslint . --max-warnings=0",
+    "test": "npm run build:test && node --test --test-concurrency=1 \"dist-test/test/**/*.test.js\"",
+    "prepublishOnly": "npm run lint && npm test && npm run build",
+    "prepack": "npm run build"
+  },
+  "devDependencies": {
+    "@eslint/js": "^10.0.1",
+    "@types/node": "^26.2.0",
+    "eslint": "^10.9.0",
+    "homebridge": "^2.4.0",
+    "rimraf": "^6.1.3",
+    "typescript": "^6.0.3",
+    "typescript-eslint": "^8.67.0"
+  }
+}
