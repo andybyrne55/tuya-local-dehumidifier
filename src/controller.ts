@@ -30,22 +30,28 @@ export interface ControllerTimings {
   powerSettleMs: number;
   /** After switching off, how long coming on again counts as the unit toggling instead of someone switching it on. */
   toggleBackMs: number;
+  /** After switching on or off, how long the unit does not listen to the opposite. */
+  powerPauseMs: number;
 }
 
 export const DEFAULT_CONTROLLER_TIMINGS: ControllerTimings = {
   collectMs: 300,
   confirmMs: 2_500,
-  waitForConnectionMs: 10_000,
+  waitForConnectionMs: 2_400,
   offlineGraceMs: 30_000,
   modeSettleMs: 2_500,
   powerSettleMs: 2_000,
   toggleBackMs: 1_500,
+  powerPauseMs: 200,
 };
 
 /** How often a change is sent before it is given up; also how many connections may be lost in a row while trying. */
 const ATTEMPTS = 3;
 /** Requests that keep coming in are not collected for longer than this many times `collectMs`. */
 const MAX_COLLECT = 4;
+
+/** What came of a request: the unit confirmed it, it cannot be done in the current mode, or the unit did not do it. */
+export type Outcome = 'done' | 'refused' | 'failed';
 
 interface ControllerEvents {
   state: [];
@@ -61,6 +67,8 @@ export class DehumidifierController extends EventEmitter<ControllerEvents> {
   private readonly pending = new Map<string, DpValue>();
   /** How often each pending value has been sent without being confirmed. */
   private readonly attempts = new Map<string, number>();
+  /** Who is waiting to hear what came of a request, and which data points are still open. */
+  private readonly requests = new Set<{ open: Set<string>; resolve: (outcome: Outcome) => void }>();
   /** Settings changed while the unit was off, for units that ignore them then. Sent when it is switched on. */
   private readonly saved = new Map<string, DpValue>();
   /** What was sent last and is still unconfirmed. */
@@ -88,6 +96,8 @@ export class DehumidifierController extends EventEmitter<ControllerEvents> {
   private doubtful = false;
   /** Until this time, coming on again means that the unit took "off" for a press of its button. */
   private togglesBackUntil = 0;
+  /** Until this time the unit may not listen to the next "on" or "off". */
+  private powerPausedUntil = 0;
   /** The pending mode was not requested, but added to keep the unit out of a mode that must not start from HomeKit. */
   private modeAdded = false;
   private unsafeLogged = false;
@@ -134,11 +144,22 @@ export class DehumidifierController extends EventEmitter<ControllerEvents> {
     this.stopped = true;
     clearTimeout(this.offlineTimer);
     this.connection.stop();
+    for (const { open } of [...this.requests]) {
+      this.settle([...open], 'failed');
+    }
     this.wake();
   }
 
-  /** Requests a change. The outcome shows in `state`; it never throws. */
-  request(change: Change): void {
+  /**
+   * Requests a change, which shows in `state` at once. Resolves when all of it is confirmed, kept for when the unit is on, or
+   * replaced by a newer request, and as soon as a part of it fails. Never rejects.
+   */
+  request(change: Change): Promise<Outcome> {
+    const dps = Object.keys(encodeChange(this.model, change));
+    this.settle(dps, 'done');
+    const outcome = dps.length
+      ? new Promise<Outcome>((resolve) => this.requests.add({ open: new Set(dps), resolve }))
+      : Promise.resolve<Outcome>('done');
     for (const [dp, value] of Object.entries(encodeChange(this.model, change))) {
       this.modeAdded &&= dp !== this.model.mode.dp;
       this.saved.delete(dp);
@@ -149,18 +170,31 @@ export class DehumidifierController extends EventEmitter<ControllerEvents> {
     }
     this.emit('state');
     this.startWork();
+    return outcome;
+  }
+
+  private settle(dps: string[], outcome: Outcome): void {
+    for (const request of [...this.requests]) {
+      const count = request.open.size;
+      dps.forEach((dp) => request.open.delete(dp));
+      if (request.open.size < count && (outcome !== 'done' || !request.open.size)) {
+        this.requests.delete(request);
+        request.resolve(outcome);
+      }
+    }
   }
 
   private startWork(): void {
     this.newRequest = true;
+    this.connection.hurry();
     this.wake();
     if (!this.working && !this.stopped) {
-      void this.work();
+      this.work().catch((err: unknown) => this.log.error(`Unexpected error while sending: ${String(err)}`));
     }
   }
 
   private receive(dps: Dps): void {
-    const { power, humidity, mode } = this.model;
+    const { power, humidity, mode, target } = this.model;
     const before = this.known ? this.state : undefined;
     const external: Dps = {};
     let toggledBack = false;
@@ -177,6 +211,7 @@ export class DehumidifierController extends EventEmitter<ControllerEvents> {
         this.attempts.delete(dp);
         if (this.pending.get(dp) === value) {
           this.pending.delete(dp);
+          this.settle([dp], 'done');
         }
       } else if (this.settings.has(dp) && this.reported[dp] !== value && !this.pending.has(dp)) {
         external[dp] = value;
@@ -186,6 +221,9 @@ export class DehumidifierController extends EventEmitter<ControllerEvents> {
         toggledBack ||= dp === power && value === true && performance.now() < this.togglesBackUntil;
       }
     }
+    if (power in dps && this.reported[power] !== dps[power]) {
+      this.powerPausedUntil = performance.now() + this.timings.powerPauseMs;
+    }
     if (this.reported[power] === false && dps[power] === true && this.model.ignoresSettingsWhenOff) {
       this.powerSettledAt = performance.now() + this.timings.powerSettleMs;
     }
@@ -194,7 +232,7 @@ export class DehumidifierController extends EventEmitter<ControllerEvents> {
     }
     this.reported = { ...this.reported, ...dps };
     // A push can arrive before the first full report; it says nothing about the rest.
-    const full = power in dps && humidity in dps;
+    const full = [power, humidity, mode.dp, target.dp].every((dp) => dp in dps);
     const current = full && this.asked && this.connection.isUpToDate;
     if (dps[power] === this.powerSent || current || full && !this.fresh) {
       this.powerSent = undefined;
@@ -237,11 +275,15 @@ export class DehumidifierController extends EventEmitter<ControllerEvents> {
 
   private summary(): string {
     const { power, humidity, temperature } = this.state;
-    return `${power ? 'on' : 'off'}, ${humidity} % humidity${this.model.temperature ? `, ${temperature} °C` : ''}`;
+    return [
+      power ? 'on' : 'off',
+      ...(humidity === undefined ? [] : [`${humidity} % humidity`]),
+      ...(temperature === undefined ? [] : [`${temperature} °C`]),
+    ].join(', ');
   }
 
   private logFaults(before: DehumidifierState | undefined, now: DehumidifierState): void {
-    if (now.tankFull !== (before?.tankFull ?? false)) {
+    if (now.tankFull !== undefined && now.tankFull !== (before?.tankFull ?? false)) {
       this.log[now.tankFull ? 'warn' : 'info'](now.tankFull ? 'The water tank is full or missing' : 'The water tank is back in place');
     }
     if (now.cleanFilter && !before?.cleanFilter) {
@@ -354,6 +396,10 @@ export class DehumidifierController extends EventEmitter<ControllerEvents> {
     if (this.powerSent !== undefined) {
       await this.until(() => this.powerSent === undefined || !this.canSend, this.timings.confirmMs);
     }
+    const pause = this.powerPausedUntil - performance.now();
+    if (pause > 0 && this.reported[power] !== this.pending.get(power)) {
+      await this.until(() => !this.canSend, pause);
+    }
     const unsure = () => this.doubtful || this.powerSent !== undefined || this.reported[power] === this.pending.get(power);
     if (unsure()) {
       this.ask();
@@ -380,6 +426,7 @@ export class DehumidifierController extends EventEmitter<ControllerEvents> {
     if (this.reported[power] === this.pending.get(power)) {
       this.pending.delete(power);
       this.attempts.delete(power);
+      this.settle([power], 'done');
       this.log.debug(`Already ${this.isOn ? 'on' : 'off'}: nothing sent`);
       if (this.isOn && this.lastMode?.neverResume) {
         this.addSafeMode();
@@ -477,6 +524,11 @@ export class DehumidifierController extends EventEmitter<ControllerEvents> {
       this.attempts.delete(dp);
       this.awaiting.delete(dp);
     }
+    this.settle(dps, 'failed');
+    if (this.asked) {
+      // The unit has not answered since, so what was sent may still be on its way.
+      this.connection.reset(reason);
+    }
     if (Object.keys(changes).length) {
       this.log.warn(`Could not set: ${describe(this.model, changes)} (${reason})`);
     }
@@ -523,6 +575,7 @@ export class DehumidifierController extends EventEmitter<ControllerEvents> {
       this.attempts.delete(dp);
       this.saved.set(dp, value);
     }
+    this.settle(settings.map(([dp]) => dp), 'done');
     if (settings.length) {
       this.log.info(`Saved until the unit is switched on: ${describe(this.model, Object.fromEntries(settings))}`);
     }
@@ -570,6 +623,7 @@ export class DehumidifierController extends EventEmitter<ControllerEvents> {
     for (const setting of mode.locked ?? []) {
       const dp = lockedDp(this.model, setting);
       if (dp !== undefined && this.pending.delete(dp)) {
+        this.settle([dp], 'refused');
         this.log.info(`The ${setting === 'target' ? 'target humidity' : 'fan speed'} cannot be changed in ${mode.name.toLowerCase()} mode`);
       }
     }

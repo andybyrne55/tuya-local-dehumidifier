@@ -85,6 +85,21 @@ export class Connection extends EventEmitter<ConnectionEvents> {
     return this.unanswered === 0;
   }
 
+  /** Drops the connection and sets up a new one, so that nothing that was sent on it can still arrive. */
+  reset(reason: string): void {
+    if (this.ready) {
+      this.drop(reason);
+    }
+  }
+
+  /** Does not wait for the next attempt, because someone wants something from the unit now. */
+  hurry(): void {
+    if (this.reconnectTimer && !this.socket && !this.stopped) {
+      clearTimeout(this.reconnectTimer);
+      this.connect();
+    }
+  }
+
   /** For when it is clear that no more answers will come: some query was lost. */
   forgetQueries(): void {
     this.unanswered = 0;
@@ -123,6 +138,7 @@ export class Connection extends EventEmitter<ConnectionEvents> {
   }
 
   private connect(): void {
+    this.reconnectTimer = undefined;
     const socket = new Socket();
     this.socket = socket;
     // Handlers ignore sockets that have already been replaced.
@@ -253,6 +269,12 @@ export class Connection extends EventEmitter<ConnectionEvents> {
     const socket = this.socket;
     this.socket = undefined;
     socket?.on('error', () => undefined);
-    socket?.destroy();
+    // The operating system keeps resending what was written to a closed socket, for a minute or more. After a WiFi dropout a
+    // command could so arrive long after it was given up. A reset throws that away.
+    if (socket?.connecting) {
+      socket.destroy();
+    } else {
+      socket?.resetAndDestroy();
+    }
   }
 }

@@ -6,17 +6,18 @@ import type { Dps } from './protocol/types.js';
 export interface DehumidifierState {
   power: boolean;
   target: number;
-  humidity: number;
-  temperature: number;
+  /** Undefined, like the other readings below, while the unit does not report it. */
+  humidity?: number;
+  temperature?: number;
   /** Index into the model's speeds. */
-  fan: number;
+  fan?: number;
   mode: ModeDefinition;
-  locked: boolean;
-  swing: boolean;
-  /** Extra functions that are on, by data point. */
-  options: Record<string, boolean>;
-  tankFull: boolean;
-  cleanFilter: boolean;
+  locked?: boolean;
+  swing?: boolean;
+  /** Extra functions, by data point. */
+  options: Record<string, boolean | undefined>;
+  tankFull?: boolean;
+  cleanFilter?: boolean;
   /** Anything else the unit reports, in words. */
   faults: string[];
 }
@@ -36,9 +37,14 @@ function int(value: unknown, fallback: number): number {
   return typeof value === 'number' && Number.isFinite(value) ? value : fallback;
 }
 
-/** A reading within the limits of HomeKit, which rejects anything else. */
-function reading(value: unknown, fallback: number, min: number, max: number): number {
-  return Math.min(max, Math.max(min, int(value, fallback)));
+/** A value within the limits of HomeKit, which rejects anything else. */
+function within(value: number, min: number, max: number): number {
+  return Math.min(max, Math.max(min, value));
+}
+
+/** Never makes up a value: a missing reading must not look like a real one. */
+function reading(value: unknown, min: number, max: number): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) ? within(value, min, max) : undefined;
 }
 
 export function normalMode(model: Model): ModeDefinition {
@@ -48,28 +54,33 @@ export function normalMode(model: Model): ModeDefinition {
 export function decodeState(model: Model, dps: Dps): DehumidifierState {
   const { fault, fan, mode } = model;
   const read = (dp: string | undefined) => (dp === undefined ? undefined : dps[dp]);
-  const faultBits = int(read(fault?.dp), 0);
+  const faultBits = reading(read(fault?.dp), 0, Number.MAX_SAFE_INTEGER);
+  const hasFault = (bit: number | undefined) => (faultBits === undefined ? undefined : (faultBits & (bit ?? 0)) !== 0);
+  const flag = (dp: string | undefined) => {
+    const value = read(dp);
+    return typeof value === 'boolean' ? value : undefined;
+  };
   // Some units choose the speed themselves ("auto"): show the middle one.
-  const speed = fan ? fan.speeds.indexOf(String(dps[fan.dp])) : 0;
+  const speed = fan && typeof dps[fan.dp] === 'string' ? fan.speeds.indexOf(String(dps[fan.dp])) : undefined;
   return {
     power: dps[model.power] === true,
-    target: reading(dps[model.target.dp], model.target.min, 0, 100),
-    humidity: reading(dps[model.humidity], 0, 0, 100),
-    temperature: reading(read(model.temperature), 0, -50, 100),
-    fan: fan && speed < 0 ? Math.floor(fan.speeds.length / 2) : speed,
+    target: within(int(dps[model.target.dp], model.target.min), 0, 100),
+    humidity: reading(dps[model.humidity], 0, 100),
+    temperature: reading(read(model.temperature), -50, 100),
+    fan: fan && speed === -1 ? Math.floor(fan.speeds.length / 2) : speed,
     mode: mode.modes.find(({ value }) => value === dps[mode.dp]) ?? normalMode(model),
-    locked: read(model.lock) === true,
-    swing: read(model.swing) === true,
-    options: Object.fromEntries((model.options ?? []).map(({ dp }) => [dp, dps[dp] === true])),
-    tankFull: (faultBits & (fault?.tankFull ?? 0)) !== 0,
-    cleanFilter: (faultBits & (fault?.cleanFilter ?? 0)) !== 0,
-    faults: Object.entries(fault?.others ?? {}).filter(([bit]) => (faultBits & Number(bit)) !== 0).map(([, text]) => text),
+    locked: flag(model.lock),
+    swing: flag(model.swing),
+    options: Object.fromEntries((model.options ?? []).map(({ dp }) => [dp, flag(dp)])),
+    tankFull: hasFault(fault?.tankFull),
+    cleanFilter: hasFault(fault?.cleanFilter),
+    faults: Object.entries(fault?.others ?? {}).filter(([bit]) => hasFault(Number(bit))).map(([, text]) => text),
   };
 }
 
 /** Whether the unit is drying. Units do not report their compressor, so this is worked out from what they do report. */
 export function isDrying({ power, tankFull, mode, humidity, target }: DehumidifierState): boolean {
-  return power && !tankFull && (mode.behaviour === 'always' || mode.behaviour === 'to-target' && humidity > target);
+  return power && !tankFull && (mode.behaviour === 'always' || mode.behaviour === 'to-target' && humidity !== undefined && humidity > target);
 }
 
 /** The nearest target the unit accepts. */
@@ -123,7 +134,7 @@ export function settingDps(model: Model): Set<string> {
 /** Describes settings in words, for the log. */
 export function describe(model: Model, dps: Dps): string {
   const state = decodeState(model, dps);
-  const onOff = (on: boolean) => (on ? 'on' : 'off');
+  const onOff = (on: boolean | undefined) => (on ? 'on' : 'off');
   const parts: [string | undefined, string][] = [
     [model.power, onOff(state.power)],
     [model.mode.dp, `${state.mode.name.toLowerCase()} mode`],

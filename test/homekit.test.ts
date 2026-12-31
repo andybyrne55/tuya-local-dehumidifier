@@ -109,6 +109,8 @@ test('a removed unit disappears, and a duplicate is skipped', async () => {
   assert.equal(both.accessories.length, 2);
   assert.equal((await launch([UNIT], both.accessories)).accessories.length, 1);
   assert.equal((await launch([UNIT, UNIT])).accessories.length, 1);
+  assert.equal((await launch([UNIT, UNIT], both.accessories)).accessories.length, 2, 'a duplicate is a mistake: nothing is removed');
+  assert.equal((await launch({ name: 'x' }, both.accessories)).accessories.length, 2, 'not a list');
 });
 
 test('from HomeKit to the unit and back', async () => {
@@ -130,6 +132,62 @@ test('from HomeKit to the unit and back', async () => {
     await sleep(100);
     assert.equal(accessory.getServiceById(S.LeakSensor, 'tank')!.getCharacteristic(C.LeakDetected).value, 1);
     assert.equal(main(accessory).getCharacteristic(C.CurrentHumidifierDehumidifierState).value, C.CurrentHumidifierDehumidifierState.IDLE);
+  } finally {
+    await device.close();
+  }
+});
+
+test('HomeKit hears when a command failed, and sees the real state again', async () => {
+  const device = new FakeDevice(OMNIDRY, OMNIDRY_DPS, UNIT.localKey);
+  await device.listen(6668);
+  let listening = true;
+  try {
+    const { accessories: [accessory] } = await launch([UNIT]);
+    await sleep(200);
+    const active = main(accessory).getCharacteristic(C.Active);
+    const target = main(accessory).getCharacteristic(C.RelativeHumidityDehumidifierThreshold);
+    const start = Date.now();
+    await active.handleSetRequest(1);
+    assert.ok(Date.now() - start < 1_000);
+    // One scene: both arrive together, and the unit does not take a target in laundry mode.
+    const laundry = accessory.getServiceById(S.Switch, 'laundrySwitch')!.getCharacteristic(C.On);
+    const before = target.value;
+    const [mode, refused] = await Promise.allSettled([laundry.handleSetRequest(true), target.handleSetRequest(70)]);
+    assert.equal(mode.status, 'fulfilled');
+    assert.deepEqual(refused, { status: 'rejected', reason: -70412 });
+    await sleep(50);
+    assert.equal(target.value, before);
+
+    await device.close();
+    listening = false;
+    const lost = Date.now();
+    await fails(active.handleSetRequest(0));
+    assert.ok(Date.now() - lost < 3_000, 'before Homebridge warns');
+    await sleep(50);
+    assert.equal(active.value, 1);
+    assert.equal(device.dps['1'], true);
+  } finally {
+    if (listening) {
+      await device.close();
+    }
+  }
+});
+
+test('a reading that the unit does not report is shown as not responding', async () => {
+  const dps = { ...OMNIDRY_DPS };
+  for (const dp of [OMNIDRY.temperature!, OMNIDRY.fault!.dp, OMNIDRY.fan!.dp, OMNIDRY.lock!]) {
+    delete dps[dp];
+  }
+  const device = new FakeDevice(OMNIDRY, dps, UNIT.localKey);
+  await device.listen(6668);
+  try {
+    const { accessories: [accessory] } = await launch([UNIT]);
+    await sleep(200);
+    assert.equal(await main(accessory).getCharacteristic(C.CurrentRelativeHumidity).handleGetRequest(), 61);
+    await fails(main(accessory).getCharacteristic(C.RotationSpeed).handleGetRequest());
+    await fails(main(accessory).getCharacteristic(C.LockPhysicalControls).handleGetRequest());
+    await fails(accessory.getServiceById(S.TemperatureSensor, 'temperature')!.getCharacteristic(C.CurrentTemperature).handleGetRequest());
+    await fails(accessory.getServiceById(S.LeakSensor, 'tank')!.getCharacteristic(C.LeakDetected).handleGetRequest());
   } finally {
     await device.close();
   }

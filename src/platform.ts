@@ -52,12 +52,14 @@ export class DehumidifierPlatform implements DynamicPlatformPlugin {
 
   private setup(): void {
     const entries = Array.isArray(this.config?.devices) ? (this.config.devices as unknown[]) : [];
-    if (!entries.length) {
-      this.log.warn('No dehumidifiers configured. Add one in the plugin settings.');
-    }
-
     const configs = new Map<string, DeviceConfig>();
     let rejected = 0;
+    if (this.config?.devices !== undefined && !Array.isArray(this.config.devices)) {
+      rejected++;
+      this.log.error('"devices" in the config must be a list');
+    } else if (!entries.length) {
+      this.log.warn('No dehumidifiers configured. Add one in the plugin settings.');
+    }
     entries.forEach((raw, index) => {
       const { config, errors, warnings } = validateDevice(raw, this.plugin.models);
       const name = (raw as { name?: unknown } | null)?.name;
@@ -69,6 +71,7 @@ export class DehumidifierPlatform implements DynamicPlatformPlugin {
         rejected++;
         this.log.error(`Dehumidifier ${label} skipped: ${errors.join('; ')}`);
       } else if (configs.has(config.deviceId)) {
+        rejected++;
         this.log.error(`Dehumidifier ${label} skipped: this device ID is already configured`);
       } else {
         configs.set(config.deviceId, config);

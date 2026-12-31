@@ -40,7 +40,7 @@ async function setup(options: { key?: string; model?: Model; collectMs?: number;
   );
   const controller = new DehumidifierController(model, connection, log, {
     collectMs: options.collectMs ?? 30, confirmMs: options.confirmMs ?? 80, waitForConnectionMs: 400, offlineGraceMs: 200,
-    modeSettleMs: 80, powerSettleMs: 60, toggleBackMs: 100,
+    modeSettleMs: 80, powerSettleMs: 60, toggleBackMs: 100, powerPauseMs: 25,
   });
   cleanup.push(() => controller.stop());
   controller.start();
@@ -177,7 +177,7 @@ test('tank full and filter are logged when they change, not repeatedly', async (
   const { device, controller, lines } = await setup();
   await eventually(() => controller.available, 'available');
   device.change({ '19': 1 });
-  await eventually(() => controller.state.tankFull, 'full');
+  await eventually(() => controller.state.tankFull === true, 'full');
   device.change({ '6': 62 });
   device.change({ '19': 0 });
   await eventually(() => !controller.state.tankFull, 'empty');
@@ -332,7 +332,7 @@ test('odd values from the unit are ignored', async () => {
   await eventually(() => controller.available, 'available');
   device.push({ '4': { toString: 1 }, '6': 300, '7': 'warm', '19': null } as never);
   await eventually(() => controller.state.humidity === 100, 'clamped');
-  assert.equal(controller.state.temperature, 0);
+  assert.equal(controller.state.temperature, undefined);
   assert.equal(device.connections, 1);
 });
 
@@ -781,4 +781,104 @@ test('a first answer that is lost after reconnecting does not lose an "off"', as
   await sleep(10);
   controller.request({ power: false });
   await eventually(() => device.dps['1'] === false, 'off');
+});
+
+test('a request tells what came of it', async () => {
+  const { device, controller } = await setup();
+  await eventually(() => controller.available, 'available');
+  assert.equal(await controller.request({ power: true }), 'done');
+  assert.equal(await controller.request({ power: true }), 'done', 'already on');
+  assert.equal(await controller.request({}), 'done', 'nothing to do');
+  const replaced = controller.request({ target: 40 });
+  assert.equal(await controller.request({ target: 50 }), 'done');
+  assert.equal(await replaced, 'done', 'replaced by a newer one');
+  device.refuse.add('4');
+  assert.equal(await controller.request({ fan: 1, target: 55 }), 'failed', 'not confirmed');
+  assert.equal(await controller.request({ mode: modeOf(OMNIDRY, 'Laundry') }), 'done');
+  assert.equal(await controller.request({ target: 45 }), 'refused', 'not possible in this mode');
+  await device.close();
+  assert.equal(await controller.request({ power: false }), 'failed', 'not reachable');
+  const open = controller.request({ power: false });
+  controller.stop();
+  assert.equal(await open, 'failed', 'stopped');
+});
+
+test('a command that could not be sent is not sent later', async () => {
+  const { device, port, controller } = await setup();
+  await eventually(() => controller.available, 'available');
+  await device.close();
+  assert.equal(await controller.request({ power: true }), 'failed');
+  await device.listen(port);
+  await eventually(() => controller.available && device.connections > 1, 'back');
+  await sleep(200);
+  assert.deepEqual(device.controls, []);
+});
+
+test('ElectriQ: a setting for a unit that is off counts as done once it is kept', async () => {
+  const { controller } = await setup({ model: ELECTRIQ });
+  await eventually(() => controller.available, 'available');
+  assert.equal(await controller.request({ target: 45 }), 'done');
+  assert.equal(await controller.request({ power: true }), 'done');
+});
+
+test('ElectriQ: "off" straight after "on" waits until the unit listens', async () => {
+  const { device, controller } = await setup({ model: ELECTRIQ });
+  await eventually(() => controller.available, 'available');
+  device.powerDeafMs = 15;
+  void controller.request({ power: true });
+  await eventually(() => device.controls.length === 1, 'sent');
+  assert.equal(await controller.request({ power: false }), 'done');
+  assert.equal(device.dps['1'], false);
+  assert.equal(device.controls.length, 2);
+});
+
+test('readings that the unit does not report are unknown, not zero', async () => {
+  const { device, controller, lines } = await setup();
+  for (const dp of [OMNIDRY.temperature!, OMNIDRY.fault!.dp]) {
+    delete device.dps[dp];
+  }
+  await eventually(() => controller.available, 'available');
+  const { temperature, tankFull, cleanFilter, humidity } = controller.state;
+  assert.deepEqual([temperature, tankFull, cleanFilter], [undefined, undefined, undefined]);
+  assert.equal(typeof humidity, 'number');
+  assert.ok(!lines[0].includes('°C') && !lines[0].includes('undefined'), lines[0]);
+});
+
+test('the connection is reset when a command is given up without an answer, so that it cannot arrive later', async () => {
+  for (const model of [ELECTRIQ, OMNIDRY]) {
+    const { device, controller, connection } = await setup({ model, confirmMs: 40 });
+    await eventually(() => controller.available, 'available');
+    const [reason] = [new Promise<string>((resolve) => connection.once('closed', resolve))];
+    device.silentControls = true;
+    device.ignore = 9;
+    device.ignoreQueries = 99;
+    assert.equal(await controller.request({ power: true }), 'failed');
+    assert.match(await reason, /does not answer|did not accept/);
+    device.ignoreQueries = 0;
+    device.silentControls = false;
+    const sent = device.controls.length;
+    await eventually(() => controller.available && device.connections > 1, 'back');
+    await sleep(150);
+    assert.equal(device.controls.length, sent);
+    assert.equal(controller.state.power, false);
+  }
+});
+
+test('a dropped connection is really reset', async () => {
+  const { device, controller, connection } = await setup();
+  await eventually(() => controller.available, 'available');
+  const ended = device.nextDisconnect();
+  connection.reset('test');
+  assert.equal(await ended, 'ECONNRESET');
+  await eventually(() => device.connections > 1 && controller.available, 'back');
+});
+
+test('a request does not wait for the next attempt to connect', async () => {
+  const { device, port, controller, connection } = await setup();
+  await eventually(() => controller.available, 'available');
+  Object.assign((connection as unknown as { timings: ConnectionTimings }).timings, { reconnectMinMs: 5_000, reconnectMaxMs: 5_000 });
+  device.dropClients();
+  await eventually(() => !connection.isReady, 'dropped');
+  assert.ok(port);
+  assert.equal(await controller.request({ power: true }), 'done');
 });

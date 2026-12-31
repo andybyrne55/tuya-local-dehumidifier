@@ -71,7 +71,8 @@ test('a real report is understood', () => {
   const { mode, ...rest } = decodeState(OMNIDRY, REAL);
   assert.equal(mode.name, 'Night');
   assert.deepEqual(rest, {
-    power: true, target: 60, fan: 0, humidity: 57, temperature: 14, locked: false, swing: false, options: {}, tankFull: false, cleanFilter: false, faults: [],
+    power: true, target: 60, fan: 0, humidity: 57, temperature: 14, locked: false, swing: undefined,
+    options: {}, tankFull: false, cleanFilter: false, faults: [],
   });
   const faulty = decodeState(OMNIDRY, { ...REAL, '19': 1 | 2 | 64 });
   assert.equal(faulty.tankFull, true);

@@ -44,6 +44,9 @@ export class FakeDevice {
   modeResetDelayMs = 30;
   /** How long after confirming a repeated "on" or "off" a unit that toggles then does so. */
   toggleDelayMs = 30;
+  /** After it was switched on or off, how long it ignores the opposite. */
+  powerDeafMs = 0;
+  private powerChangedAt = -Infinity;
   /** Hang up right after the session is set up. */
   hangUp = false;
   hangUpOnControl = false;
@@ -67,6 +70,15 @@ export class FakeDevice {
     this.timers.forEach(clearTimeout);
     this.dropClients();
     await new Promise<void>((resolve) => this.server ? this.server.close(() => resolve()) : resolve());
+  }
+
+  /** How the plugin ends the current connection: an error code, or "closed". */
+  nextDisconnect(): Promise<string> {
+    const [socket] = this.clients.keys();
+    return new Promise((resolve) => {
+      socket.once('error', (err: NodeJS.ErrnoException) => resolve(err.code ?? 'error'));
+      socket.once('end', () => resolve('closed'));
+    });
   }
 
   dropClients(): void {
@@ -117,6 +129,12 @@ export class FakeDevice {
       const heard = !deaf || dp === power || dp === mode.dp && dps[power] === true;
       return heard && !this.refuse.has(dp) && !locked.includes(dp);
     }));
+    if (power in accepted && accepted[power] !== this.dps[power]) {
+      if (performance.now() - this.powerChangedAt < this.powerDeafMs) {
+        return;
+      }
+      this.powerChangedAt = performance.now();
+    }
     const newMode = accepted[mode.dp];
     const reset = newMode !== undefined && newMode !== this.dps[mode.dp] ? this.modeResets[String(newMode)] : undefined;
     const toggles = this.model.repeatedPowerToggles && accepted[power] !== undefined && accepted[power] === this.dps[power];

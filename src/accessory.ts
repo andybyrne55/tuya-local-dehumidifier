@@ -18,11 +18,16 @@ type ServiceType = WithUUID<typeof Service>;
 const BASE_VERSION = readPackage(import.meta.url).version;
 const TUYA_PORT = 6668;
 const MAIN = 'main';
+/** Homebridge warns about a plugin that needs more than 3 seconds. */
+const ANSWER_MS = 2_800;
 
 export interface AccessoryContext {
   /** Names that the user gave to services in the Home app, by service. */
   chosenNames?: Record<string, string>;
 }
+
+/** For characteristics that are 0 or 1. Undefined stays undefined: not known. */
+const flag = (value: boolean | undefined) => (value === undefined ? undefined : Number(value));
 
 export class DehumidifierAccessory {
   private readonly controller: DehumidifierController;
@@ -79,13 +84,13 @@ export class DehumidifierAccessory {
       this.bind(this.service(S.TemperatureSensor, 'temperature', 'Temperature'), C.CurrentTemperature, (s) => s.temperature);
     }
     if (model.fault && config.tankAlert === 'leak') {
-      this.bind(this.service(S.LeakSensor, 'tank', 'Tank Full'), C.LeakDetected, (s) => (s.tankFull ? 1 : 0));
+      this.bind(this.service(S.LeakSensor, 'tank', 'Tank Full'), C.LeakDetected, (s) => flag(s.tankFull));
     }
     if (model.fault && config.tankAlert === 'contact') {
-      this.bind(this.service(S.ContactSensor, 'tank', 'Tank Full'), C.ContactSensorState, (s) => (s.tankFull ? 1 : 0));
+      this.bind(this.service(S.ContactSensor, 'tank', 'Tank Full'), C.ContactSensorState, (s) => flag(s.tankFull));
     }
     if (model.fault?.cleanFilter) {
-      this.bind(this.service(S.FilterMaintenance, 'filter', 'Filter'), C.FilterChangeIndication, (s) => (s.cleanFilter ? 1 : 0));
+      this.bind(this.service(S.FilterMaintenance, 'filter', 'Filter'), C.FilterChangeIndication, (s) => flag(s.cleanFilter));
     }
 
     for (const service of accessory.services.filter((s) => !this.services.has(s))) {
@@ -146,15 +151,15 @@ export class DehumidifierAccessory {
     if (model.fan) {
       const speeds = model.fan.speeds.length;
       main.getCharacteristic(C.RotationSpeed).setProps({ minValue: 0, maxValue: 100, minStep: 100 % speeds === 0 ? 100 / speeds : 1 });
-      this.bind(main, C.RotationSpeed, (s) => speedToPercent(speeds, s.fan), (v) => (
+      this.bind(main, C.RotationSpeed, (s) => (s.fan === undefined ? undefined : speedToPercent(speeds, s.fan)), (v) => (
         Number(v) === 0 ? { power: false } : { fan: percentToSpeed(speeds, Number(v)) }
       ));
     }
     if (model.lock) {
-      this.bind(main, C.LockPhysicalControls, (s) => (s.locked ? 1 : 0), (v) => ({ locked: v === 1 }));
+      this.bind(main, C.LockPhysicalControls, (s) => flag(s.locked), (v) => ({ locked: v === 1 }));
     }
     if (model.swing) {
-      this.bind(main, C.SwingMode, (s) => (s.swing ? 1 : 0), (v) => ({ swing: v === 1 }));
+      this.bind(main, C.SwingMode, (s) => flag(s.swing), (v) => ({ swing: v === 1 }));
     }
   }
 
@@ -205,34 +210,47 @@ export class DehumidifierAccessory {
   private bind(
     service: Service,
     type: CharacteristicType,
-    read: (state: DehumidifierState) => CharacteristicValue,
+    read: (state: DehumidifierState) => CharacteristicValue | undefined,
     write?: (value: CharacteristicValue) => Change,
   ): void {
     const characteristic = service.getCharacteristic(type);
     characteristic.onGet(() => {
-      this.checkAvailable();
-      return read(this.controller.state);
+      const value = this.controller.available ? read(this.controller.state) : undefined;
+      if (value === undefined) {
+        throw this.notReachable();
+      }
+      return value;
     });
     if (write) {
-      characteristic.onSet((value) => {
-        this.checkAvailable();
-        const change = write(value);
-        if (Object.keys(change).length) {
-          this.controller.request(change);
+      characteristic.onSet(async (value) => {
+        if (!this.controller.available) {
+          throw this.notReachable();
         }
+        await this.request(write(value));
       });
     }
     this.updaters.push(() => {
-      if (this.controller.available) {
-        characteristic.updateValue(read(this.controller.state));
-      } else {
-        characteristic.updateValue(this.notReachable());
-      }
+      const value = this.controller.available ? read(this.controller.state) : undefined;
+      characteristic.updateValue(value ?? this.notReachable());
     });
   }
 
-  private checkAvailable(): void {
-    if (!this.controller.available) {
+  /**
+   * Tells HomeKit whether the unit did it. If that takes longer than HomeKit wants to wait, the unit is connected but slow: then
+   * the outcome follows as an update, which shows the unit's real state again if it failed.
+   */
+  private async request(change: Change): Promise<void> {
+    let timer: NodeJS.Timeout | undefined;
+    const slow = new Promise<undefined>((resolve) => {
+      timer = setTimeout(() => resolve(undefined), ANSWER_MS);
+    });
+    const outcome = await Promise.race([this.controller.request(change), slow]);
+    clearTimeout(timer);
+    if (outcome === 'refused') {
+      const { HapStatusError, HAPStatus } = this.platform.api.hap;
+      throw new HapStatusError(HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE);
+    }
+    if (outcome === 'failed') {
       throw this.notReachable();
     }
   }

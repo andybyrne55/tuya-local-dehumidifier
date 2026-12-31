@@ -1,6 +1,6 @@
 {
   "name": "tuya-local-dehumidifier",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "type": "module",
   "description": "Shared base of Homebridge plugins for Tuya WiFi dehumidifiers: local protocol, verified commands and HomeKit services. Not a plugin itself.",
   "author": "Andrew Byrne",
